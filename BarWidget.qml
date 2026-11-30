@@ -113,6 +113,29 @@ Panel {
     actionProc.running = true
   }
 
+  // Manual restart, for when the daemon is stopped or not responding. Fixed
+  // command by absolute path; nothing from the panel goes into it.
+  property string restartError: ""
+  function restartDaemon() {
+    if (restartProc.running) return
+    root.restartError = ""
+    restartProc.running = true
+  }
+
+  Process {
+    id: restartProc
+    command: ["/usr/bin/systemctl", "--user", "restart", "relayout.service"]
+    onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        root.restartError = "Restart failed: systemctl --user status relayout"
+        return
+      }
+      // reconnect now instead of waiting for the retry timer
+      watchRestart.interval = 500
+      watchRestart.restart()
+    }
+  }
+
   onOpenedChanged: {
     if (opened) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -138,7 +161,10 @@ Panel {
   Timer {
     id: watchRestart
     interval: 3000
-    onTriggered: if (!watchProc.running) watchProc.running = true
+    onTriggered: {
+      interval = 3000
+      if (!watchProc.running) watchProc.running = true
+    }
   }
 
   Component.onCompleted: watchProc.running = true
@@ -422,6 +448,31 @@ Panel {
               onClicked: root.runPrivate("rules rm " + row.modelData.word)
             }
           }
+        }
+
+        PanelSeparator { foreground: root.foreground }
+
+        // Always shown: it is most useful when the daemon is down.
+        Button {
+          id: restartButton
+          text: restartProc.running ? "Restarting\u2026" : "Restart daemon"
+          enabled: !restartProc.running
+          bordered: true
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          fontSize: Style.font.bodySmall
+          onClicked: root.restartDaemon()
+        }
+
+        Text {
+          visible: root.restartError !== ""
+          width: parent.width
+          wrapMode: Text.Wrap
+          textFormat: Text.PlainText
+          text: root.restartError
+          color: root.bar ? root.bar.urgent : Color.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
         }
       }
     }

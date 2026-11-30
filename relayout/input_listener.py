@@ -7,6 +7,7 @@ tests/test_layout_resolver.py; this module only does the I/O around it.
 """
 import asyncio
 import logging
+import os
 import time
 
 import evdev
@@ -50,28 +51,90 @@ CTRL_KEYS = {"KEY_LEFTCTRL", "KEY_RIGHTCTRL"}
 SETTLE_S = 0.025
 MAX_WAIT_S = 0.4
 
+# How often /dev/input is checked for keyboards that appeared or vanished.
+RESCAN_S = 2.0
 
-def find_keyboards() -> list[evdev.InputDevice]:
-    """Open every keyboard-capable input device, skipping ones we can't open.
 
-    A device this process doesn't have permission for (e.g. before the user
-    has re-logged in after being added to the `input` group) must not take
-    down enumeration of every other device.
+def input_nodes() -> dict[str, int]:
+    """The input devices present now, as path -> inode.
+
+    Event numbers are reused, so the inode is what tells a replugged device
+    from the one that was there before.
     """
-    devices: list[evdev.InputDevice] = []
+    nodes: dict[str, int] = {}
     for path in evdev.list_devices():
         try:
-            device = evdev.InputDevice(path)
-        except OSError as exc:
-            logger.warning("could not open input device %s: %s", path, exc)
-            continue
-        if device.name == VIRTUAL_KEYBOARD_NAME:
-            device.close()  # our own replay device: never read it back
-        elif ecodes.EV_KEY in device.capabilities():
-            devices.append(device)
-        else:
-            device.close()
-    return devices
+            nodes[path] = os.stat(path).st_ino
+        except OSError:
+            continue  # gone between the listing and the stat
+    return nodes
+
+
+def open_keyboard(path: str) -> evdev.InputDevice | None:
+    """Open ``path`` if it is a keyboard-capable device, else return None."""
+    device = evdev.InputDevice(path)
+    if device.name == VIRTUAL_KEYBOARD_NAME:
+        device.close()  # our own replay device: never read it back
+    elif ecodes.EV_KEY in device.capabilities():
+        return device
+    else:
+        device.close()
+    return None
+
+
+def _close(device) -> None:
+    try:
+        device.close()
+    except OSError:
+        pass  # already gone
+
+
+class KeyboardWatcher:
+    """Keeps one reader task per keyboard as devices come and go."""
+
+    def __init__(self, read, scan=None, open_device=None):
+        self._read = read
+        self._scan = scan or input_nodes
+        self._open = open_device or open_keyboard
+        self.readers: dict[str, tuple] = {}  # path -> (inode, task, device)
+        self._ignored: dict[str, int] = {}  # not keyboards
+        self._failed: set[str] = set()  # warned about, retried every scan
+
+    def rescan(self) -> None:
+        nodes = self._scan()
+        for path, (inode, task, device) in list(self.readers.items()):
+            if not task.done() and nodes.get(path) == inode:
+                continue
+            if task.done() and not task.cancelled() and task.exception():
+                logger.error("reading %s failed", path, exc_info=task.exception())
+            task.cancel()
+            _close(device)
+            del self.readers[path]
+        self._failed &= set(nodes)
+        for path, inode in nodes.items():
+            if path in self.readers or self._ignored.get(path) == inode:
+                continue
+            # One device we cannot open (not in the `input` group yet, or udev
+            # has not set its permissions) must not stop the others.
+            try:
+                device = self._open(path)
+            except OSError as exc:
+                if path not in self._failed:
+                    self._failed.add(path)
+                    logger.warning("could not open input device %s: %s", path, exc)
+                continue
+            self._failed.discard(path)
+            if device is None:
+                self._ignored[path] = inode
+                continue
+            task = asyncio.create_task(self._read(device))
+            self.readers[path] = (inode, task, device)
+
+    def close(self) -> None:
+        for _, task, device in self.readers.values():
+            task.cancel()
+            _close(device)
+        self.readers.clear()
 
 
 def _key_name_for(code: int) -> str | None:
@@ -113,13 +176,6 @@ async def wait_for_quiet(held, epoch_now, started,
 
 
 async def run(daemon, lookup, hotkey: HotkeyDetector) -> None:
-    keyboards = find_keyboards()
-    if not keyboards:
-        raise RuntimeError(
-            "no keyboard input devices could be opened under /dev/input -- "
-            "is this user in the 'input' group? (re-login after usermod -aG input)"
-        )
-
     pair = daemon.layout_pair
     buffer = daemon.buffer
     held: set[str] = set()
@@ -145,6 +201,7 @@ async def run(daemon, lookup, hotkey: HotkeyDetector) -> None:
 
     async def read_device(device: evdev.InputDevice):
         nonlocal epoch
+        mine: set[str] = set()  # keys this device is holding down
         try:
             async for event in device.async_read_loop():
                 if event.type in (ecodes.EV_REL, ecodes.EV_ABS):
@@ -164,8 +221,10 @@ async def run(daemon, lookup, hotkey: HotkeyDetector) -> None:
 
                 if event_type == "down":
                     held.add(key_name)
+                    mine.add(key_name)
                 elif event_type == "up":
                     held.discard(key_name)
+                    mine.discard(key_name)
 
                 if key_name in POINTER_BUTTONS:
                     now = time.monotonic()
@@ -253,7 +312,23 @@ async def run(daemon, lookup, hotkey: HotkeyDetector) -> None:
                     )
         except OSError as exc:
             logger.warning("input device %s disconnected: %s", device.path, exc)
+        finally:
+            # No key-up will ever arrive from a vanished device, and a key
+            # stuck in `held` would block every later correction.
+            if mine:
+                held.difference_update(mine)
+                buffer.clear()
 
-    await asyncio.gather(
-        *(read_device(d) for d in keyboards), return_exceptions=True
-    )
+    watcher = KeyboardWatcher(read_device)
+    watcher.rescan()
+    if not watcher.readers:
+        raise RuntimeError(
+            "no keyboard input devices could be opened under /dev/input -- "
+            "is this user in the 'input' group? (re-login after usermod -aG input)"
+        )
+    try:
+        while True:
+            await asyncio.sleep(RESCAN_S)
+            watcher.rescan()
+    finally:
+        watcher.close()

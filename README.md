@@ -64,7 +64,8 @@ written to disk.
 ## How it works
 
 relayout reads key events passively from `/dev/input` (it never grabs the
-keyboard, so typing is never delayed) and compiles the real XKB keymap of
+keyboard, so typing is never delayed; keyboards plugged in or reconnected
+later are picked up within a couple of seconds) and compiles the real XKB keymap of
 each layout in the pair with `libxkbcommon`, so it knows exactly which
 character each physical key produces in either layout. When you press Space
 or a word-ending punctuation key it renders the last word in both layouts,
@@ -161,8 +162,10 @@ A keyboard icon, dimmed while auto-correction is off or paused (excluded
 app, polkit prompt, lock screen). Left click opens a panel: auto-correct
 on/off, turn it off for the current app, add a word to a layout, move a
 learned word to the other layout, or remove it. Right click toggles
-auto-correction. The widget only talks to the daemon through the `relayout`
-command (installed to `~/.local/bin`), so the daemon must be installed.
+auto-correction. **Restart daemon** at the bottom of the panel runs
+`systemctl --user restart relayout.service`, also when the daemon is down.
+Otherwise the widget only talks to the daemon through the installed
+`relayout` command, so the daemon must be installed.
 
 ## Commands
 
