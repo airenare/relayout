@@ -206,6 +206,51 @@ def test_startup_without_any_keyboard_still_fails_loudly(monkeypatch):
         raise AssertionError("expected RuntimeError")
 
 
+def test_new_keyboards_are_found_quickly():
+    """Keys typed before a keyboard is opened are lost, so the blind window is short."""
+    assert input_listener.RESCAN_S <= 0.25
+
+
+def test_keyboards_coming_and_going_are_logged(caplog):
+    async def scenario():
+        bus = Bus()
+        bus.plug("/dev/input/event26")
+        watcher = watcher_for(bus, [])
+        watcher.rescan()
+        await tick()
+        bus.unplug("/dev/input/event26")
+        watcher.rescan()
+        await tick()
+        watcher.close()
+
+    with caplog.at_level("INFO", logger="relayout.input_listener"):
+        asyncio.run(scenario())
+    text = caplog.text
+    assert "keyboard /dev/input/event26 attached" in text
+    assert "keyboard /dev/input/event26 removed" in text
+
+
+def test_corrections_are_logged_by_size_never_by_text(caplog):
+    from relayout.buffer import TypedTextBuffer
+    from relayout.daemon import Daemon
+    from relayout.keymap import LayoutPair
+
+    pair = LayoutPair("us", "ru")
+    buf = TypedTextBuffer()
+    for t, (code, ch) in enumerate([(35, "h"), (31, "i")]):  # h, i on the US layout
+        buf.record(keycode=code, level=0, active_layout="us", displayed_char=ch, timestamp=float(t))
+    daemon = Daemon(pair, buf)
+    from unittest.mock import patch
+
+    with caplog.at_level("INFO", logger="relayout.daemon"), \
+         patch("relayout.daemon.selection.read_primary_selection", return_value=""), \
+         patch("relayout.daemon.inject.type_text"), \
+         patch("relayout.daemon.inject.send_backspaces"):
+        daemon.correct()
+    assert "corrected 2 keys + 0 spaces us->ru (hotkey" in caplog.text
+    assert "hi" not in caplog.text.replace("hotkey", "")
+
+
 # --- bar widget: manual restart -----------------------------------------------
 
 

@@ -38,7 +38,10 @@ written to disk.
   same by hand).
 - **Learns your words.** Flip the same word by hand twice, or undo the same
   auto-correction twice, and relayout remembers: `next` typed on the
-  Russian layout (`туче`, a real Russian word) now always flips.
+  Russian layout (`туче`, a real Russian word) now always flips. Undoing a
+  correction that produced a real word, when what you typed is no word at all
+  (`xnj` for `что`), does not teach anything, so a slip cannot block a good
+  correction for good; keep such a string as typed with `relayout rules keep`.
 - **Careful by design.** It leaves alone words with digits, symbols inside
   the word (URLs, emails, flags; a trailing `?` or a hyphen between letters
   is fine), `camelCase`/`iPhone`/ALL CAPS, executables in `$PATH` (`jq`,

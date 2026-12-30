@@ -170,20 +170,41 @@ def test_mixed_layout_chunk_is_skipped(pair, detector, tmp_path):
 
 # --- undo and learning -----------------------------------------------
 
-def test_hotkey_undoes_auto_correction_and_learns_after_two(pair, detector, tmp_path):
+def test_hotkey_undoes_auto_correction_and_learns_after_two(pair, detector, tmp_path, monkeypatch):
+    # The undone text is a real word here (a name in the list, say), so the
+    # undo is a real "keep what I typed".
     d, buf, fx = make(pair, detector, tmp_path)
     for _ in range(2):
         buf.clear()
         fx.calls.clear()
         chunk, spaces = word_and_space(buf, pair, "us", "ghbdtn")
         assert d.auto_correct(chunk, spaces)
-        d.correct()  # undo
+        with monkeypatch.context() as m:
+            m.setattr(detector, "is_word", lambda layout, text: layout == "us" and text == "ghbdtn")
+            d.correct()  # undo
         assert fx.calls[-3:] == [("bs", 7), ("type", "ghbdtn "), ("switch", "us")]
     assert d.store.words == {"ghbdtn": "us"}
     assert json.loads((tmp_path / "state.json").read_text())["words"] == {"ghbdtn": "us"}
     buf.clear()
     chunk, spaces = word_and_space(buf, pair, "us", "ghbdtn")
     assert not d.auto_correct(chunk, spaces)  # now protected
+
+
+def test_undoing_a_correction_to_a_real_word_does_not_teach_gibberish(pair, detector, tmp_path):
+    """`xnj` -> `что` undone (garbled output, a slip) must not learn "keep xnj"."""
+    d, buf, fx = make(pair, detector, tmp_path)
+    for _ in range(4):
+        buf.clear()
+        chunk, spaces = word_and_space(buf, pair, "us", "xnj")
+        assert d.auto_correct(chunk, spaces)
+        d.correct()  # undo
+    assert d.store.words == {}
+    assert not (tmp_path / "state.json").exists() or json.loads(
+        (tmp_path / "state.json").read_text()
+    ).get("words", {}) == {}
+    buf.clear()
+    chunk, spaces = word_and_space(buf, pair, "us", "xnj")
+    assert d.auto_correct(chunk, spaces)  # still corrected
 
 
 def test_manual_flip_of_last_word_after_space_and_learning(pair, detector, tmp_path):

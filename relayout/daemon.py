@@ -6,6 +6,7 @@ so the policy can be unit-tested without a compositor.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import re
 import time
@@ -19,6 +20,8 @@ from relayout.keymap import LayoutPair
 from relayout.output import LAYOUT_SETTLE_S
 from relayout.hypr import normalize_address as hypr_normalize
 from relayout.rules import Store, rule_key
+
+logger = logging.getLogger(__name__)
 
 # How long the hotkey keeps toggling the last corrected word. Any other key,
 # click or window change ends it sooner.
@@ -297,9 +300,20 @@ class Daemon:
 
     def _retype(self, chunk, cur, cur_text, other_text, spaces, auto) -> bool:
         other = self.layout_pair.other(cur)
+        started = self.clock()
         if not self._emit(chunk, len(chunk), other_text, spaces, other):
+            logger.info(
+                "correction stopped: focus moved (%d keys + %d spaces, %s)",
+                len(chunk), spaces, "auto" if auto else "hotkey",
+            )
             self.buffer.clear()
             return False
+        # Counts only: what was typed is never logged.
+        logger.info(
+            "corrected %d keys + %d spaces %s->%s (%s, %.0f ms)",
+            len(chunk), spaces, cur, other, "auto" if auto else "hotkey",
+            (self.clock() - started) * 1000,
+        )
         self.buffer.clear()
         self.buffer.context_layout = other
         self.last = Correction(
@@ -364,7 +378,7 @@ class Daemon:
             return
         if last.flipped:
             last.flipped = False
-            if last.auto:
+            if last.auto and self._undo_teaches(last):
                 self._learn(last.orig_text, last.orig_layout, last.new_text)
         else:
             last.flipped = True
@@ -398,6 +412,22 @@ class Daemon:
             self.on_change()
         else:
             self._counts[(key, layout)] = n
+
+    def _undo_teaches(self, last: "Correction") -> bool:
+        """Whether undoing this auto-correction says "keep what I typed".
+
+        Not when the correction is a real word and what was typed is no word at
+        all (`xnj` -> `что`): that undo is far more likely a garbled or
+        accidental correction than a wish to keep gibberish, and a learned
+        "keep xnj" would block every later `что`. Strings that are no word in
+        either layout (names, commands) still teach, and so do real words.
+        """
+        if self.detector is None:
+            return True
+        other = self.layout_pair.other(last.orig_layout)
+        return self.detector.is_word(last.orig_layout, last.orig_text) or not (
+            self.detector.is_word(other, last.new_text)
+        )
 
     def _both_real(self, layout, text, other, other_text) -> bool:
         return bool(

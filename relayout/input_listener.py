@@ -52,7 +52,9 @@ SETTLE_S = 0.025
 MAX_WAIT_S = 0.4
 
 # How often /dev/input is checked for keyboards that appeared or vanished.
-RESCAN_S = 2.0
+# Keys typed on a keyboard before it is opened are never seen, so a word that
+# starts inside this window is only partly in the buffer: keep it short.
+RESCAN_S = 0.2
 
 
 def input_nodes() -> dict[str, int]:
@@ -110,6 +112,7 @@ class KeyboardWatcher:
             task.cancel()
             _close(device)
             del self.readers[path]
+            logger.info("keyboard %s removed", path)
         self._failed &= set(nodes)
         for path, inode in nodes.items():
             if path in self.readers or self._ignored.get(path) == inode:
@@ -129,6 +132,7 @@ class KeyboardWatcher:
                 continue
             task = asyncio.create_task(self._read(device))
             self.readers[path] = (inode, task, device)
+            logger.info("keyboard %s attached (%s)", path, getattr(device, "name", "?"))
 
     def close(self) -> None:
         for _, task, device in self.readers.values():
